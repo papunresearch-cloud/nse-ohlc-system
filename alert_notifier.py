@@ -27,15 +27,10 @@ from firebase_manager import init_firebase, sanitize_key
 IST = pytz.timezone(TIMEZONE)
 
 
-def send_telegram_alert(target_chat_ids: list, stock_code: str, alert_type: str, cmp_val: float, boundary_val: float = None):
-    """Sends Markdown formatted alert message via official Telegram Bot API."""
-    if not TELEGRAM_BOT_TOKEN:
-        logger.warning("[ALERT-TELEGRAM] TELEGRAM_BOT_TOKEN is not configured. Skipping dispatch.")
-        return
-
-    # Filter for valid numeric Telegram Chat IDs
+def resolve_telegram_recipients(target_chat_ids: list = None) -> set:
+    """Resolves valid numeric Telegram Chat IDs from provided list, Firebase contacts, and config fallback."""
     recipients = set()
-    for cid in target_chat_ids:
+    for cid in (target_chat_ids or []):
         clean_cid = str(cid).strip()
         if clean_cid.isdigit() and len(clean_cid) in [8, 9, 10]:
             recipients.add(clean_cid)
@@ -43,9 +38,86 @@ def send_telegram_alert(target_chat_ids: list, stock_code: str, alert_type: str,
     if TELEGRAM_CHAT_ID and str(TELEGRAM_CHAT_ID).strip().isdigit():
         recipients.add(str(TELEGRAM_CHAT_ID).strip())
 
-    if not recipients:
-        logger.warning("[ALERT-TELEGRAM] No valid numeric Telegram Chat IDs found.")
+    return recipients
+
+
+def _post_telegram_message(recipients: set, message: str, tag: str, timeout: int = 10):
+    """Dispatches a Markdown message to all resolved Telegram recipients."""
+    if not TELEGRAM_BOT_TOKEN:
+        logger.warning(f"[{tag}] TELEGRAM_BOT_TOKEN is not configured. Skipping dispatch.")
         return
+
+    if not recipients:
+        logger.warning(f"[{tag}] No valid numeric Telegram Chat IDs found.")
+        return
+
+    url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
+    for chat_id in recipients:
+        try:
+            payload = {
+                "chat_id": chat_id,
+                "text": message,
+                "parse_mode": "Markdown"
+            }
+            res = requests.post(url, json=payload, timeout=timeout)
+            if res.status_code == 200:
+                logger.info(f"[{tag}] Delivered to Chat ID {chat_id}")
+            else:
+                logger.warning(f"[{tag}] Delivery failed for Chat ID {chat_id} (HTTP {res.status_code}): {res.text}")
+        except Exception as e:
+            logger.error(f"[{tag}] Network error delivering to Chat ID {chat_id}: {e}")
+
+
+def send_server_lifecycle_alert(
+    event_type: str,
+    started_at: str,
+    stopped_at: str = None,
+    running_hours: float = None,
+    signal_num: int = None
+):
+    """Sends a one-time Telegram notification when the Render backend starts or stops."""
+    init_firebase()
+    active_chat_ids = []
+    try:
+        alerts_root = db.reference("alerts").get() or {}
+        if isinstance(alerts_root, dict):
+            contacts_dict = alerts_root.get("whatsapp", {}) or {}
+            if isinstance(contacts_dict, dict):
+                for item in contacts_dict.values():
+                    if isinstance(item, dict) and item.get("enabled", True):
+                        cid = str(item.get("phone", "")).strip()
+                        if cid:
+                            active_chat_ids.append(cid)
+    except Exception as e:
+        logger.warning(f"[SERVER-TELEGRAM] Could not read Firebase alert contacts, using fallback: {e}")
+
+    recipients = resolve_telegram_recipients(active_chat_ids)
+
+    if event_type == "STARTED":
+        prev_stop_line = f"• *Last Stop:* `{stopped_at}`\n" if stopped_at else ""
+        message = (
+            f"🟢 *RENDER SERVER STARTED*\n\n"
+            f"• *Start Time:* `{started_at}`\n"
+            f"{prev_stop_line}"
+            f"• *Status:* `ONLINE / AWAKE`\n"
+        )
+    else:
+        hrs_str = f"{running_hours:.2f} hrs" if running_hours is not None else "0.00 hrs"
+        reason_str = f"Signal {signal_num}" if signal_num is not None else "Graceful Shutdown"
+        message = (
+            f"🔴 *RENDER SERVER STOPPED*\n\n"
+            f"• *Stop Time:* `{stopped_at or 'N/A'}`\n"
+            f"• *Start Time:* `{started_at or 'N/A'}`\n"
+            f"• *Running Hours:* `{hrs_str}`\n"
+            f"• *Reason:* `{reason_str}`\n"
+        )
+
+    _post_telegram_message(recipients, message, tag="SERVER-TELEGRAM", timeout=5)
+
+
+def send_telegram_alert(target_chat_ids: list, stock_code: str, alert_type: str, cmp_val: float, boundary_val: float = None):
+    """Sends Markdown formatted alert message via official Telegram Bot API."""
+    recipients = resolve_telegram_recipients(target_chat_ids)
 
     # Visual indicators and formatted message construction
     now_time_str = datetime.now(IST).strftime('%H:%M:%S IST')
@@ -70,22 +142,7 @@ def send_telegram_alert(target_chat_ids: list, stock_code: str, alert_type: str,
         f"• *Time:* `{now_time_str}`\n"
     )
 
-    url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
-
-    for chat_id in recipients:
-        try:
-            payload = {
-                "chat_id": chat_id,
-                "text": message,
-                "parse_mode": "Markdown"
-            }
-            res = requests.post(url, json=payload, timeout=10)
-            if res.status_code == 200:
-                logger.info(f"[ALERT-TELEGRAM] Delivered '{signal_title}' for {stock_code} to Chat ID {chat_id}")
-            else:
-                logger.warning(f"[ALERT-TELEGRAM] Delivery failed for Chat ID {chat_id} (HTTP {res.status_code}): {res.text}")
-        except Exception as e:
-            logger.error(f"[ALERT-TELEGRAM] Network error delivering to Chat ID {chat_id}: {e}")
+    _post_telegram_message(recipients, message, tag="ALERT-TELEGRAM", timeout=10)
 
 
 def evaluate_market_alerts():

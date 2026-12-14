@@ -53,6 +53,7 @@ from market_calendar import MarketCalendar
 from sync_child import sync_historical_script
 from live_child import update_live_script
 from yahoo_manager import get_latest_available_trading_date
+from alert_notifier import send_server_lifecycle_alert
 
 def add_minutes_to_time(t: dt_time, minutes: int) -> dt_time:
     dt = datetime.combine(date.today(), t) + timedelta(minutes=minutes)
@@ -91,6 +92,7 @@ except ImportError:
 
 IST = pytz.timezone(TIMEZONE)
 _keep_running = True
+_shutdown_signal = None
 _screener_lock = threading.Lock()
 
 
@@ -371,8 +373,9 @@ def start_http_listener():
 
 
 def handle_shutdown(signum, frame):
-    global _keep_running
+    global _keep_running, _shutdown_signal
     logger.info(f"Signal ({signum}) caught. Terminating Master gracefully...")
+    _shutdown_signal = signum
     _keep_running = False
 
 
@@ -397,6 +400,8 @@ class MasterOrchestrator:
         self.last_param_calc_time = 0.0
         self.last_heartbeat_time = 0.0
         self.last_command_ts = time.time() * 1000
+        self.server_start_epoch = 0.0
+        self.server_start_ist = ""
 
         self.post_market_sync_done = False
         self.post_market_screener_done = False
@@ -417,6 +422,64 @@ class MasterOrchestrator:
             except Exception as e:
                 logger.debug(f"[POST-MARKET] Failed to clear node 0 for {name}: {e}")
         logger.info(f"[POST-MARKET] Cleared node 0 for {cleared} stocks.")
+
+    def record_server_start(self):
+        """Records server startup timestamp to Firebase and sends a one-time Telegram alert."""
+        self.server_start_epoch = time.time()
+        self.server_start_ist = datetime.now(IST).strftime("%Y-%m-%d %H:%M:%S IST")
+        prev_stop_time = None
+
+        try:
+            existing = db.reference("system_status").get() or {}
+            if isinstance(existing, dict):
+                prev_stop_time = existing.get("last_stop_time")
+
+            db.reference("system_status").update({
+                "backend_power": "RUNNING",
+                "last_start_time": self.server_start_ist,
+                "start_epoch": self.server_start_epoch,
+                "last_heartbeat": self.server_start_ist,
+                "heartbeat_epoch": self.server_start_epoch
+            })
+            self.last_heartbeat_time = self.server_start_epoch
+            logger.info(f"[LIFECYCLE] Server start recorded -> {self.server_start_ist}")
+        except Exception as e:
+            logger.error(f"[LIFECYCLE] Failed to record server start: {e}")
+
+        threading.Thread(
+            target=send_server_lifecycle_alert,
+            kwargs={
+                "event_type": "STARTED",
+                "started_at": self.server_start_ist,
+                "stopped_at": prev_stop_time
+            },
+            daemon=True
+        ).start()
+
+    def record_server_stop(self):
+        """Records server stop timestamp and running hours to Firebase and sends a one-time Telegram alert."""
+        stop_epoch = time.time()
+        stop_ist_str = datetime.now(IST).strftime("%Y-%m-%d %H:%M:%S IST")
+        running_hours = round(max(0.0, (stop_epoch - self.server_start_epoch) / 3600.0), 2) if self.server_start_epoch else 0.0
+
+        try:
+            db.reference("system_status").update({
+                "backend_power": "STOPPED",
+                "last_stop_time": stop_ist_str,
+                "stop_epoch": stop_epoch,
+                "last_running_hours": running_hours
+            })
+            logger.info(f"[LIFECYCLE] Server stop recorded -> {stop_ist_str} (Running: {running_hours:.2f} hrs)")
+        except Exception as e:
+            logger.error(f"[LIFECYCLE] Failed to record server stop: {e}")
+
+        send_server_lifecycle_alert(
+            event_type="STOPPED",
+            started_at=self.server_start_ist,
+            stopped_at=stop_ist_str,
+            running_hours=running_hours,
+            signal_num=_shutdown_signal
+        )
 
     def record_heartbeat(self):
         try:
@@ -502,7 +565,7 @@ class MasterOrchestrator:
         logger.info("==================================================")
 
         self.replan_daily_routine()
-        self.record_heartbeat()
+        self.record_server_start()
 
         threading.Thread(target=self.execute_historical_sync, kwargs={"is_manual": False}, daemon=True).start()
 
@@ -635,6 +698,7 @@ class MasterOrchestrator:
                 logger.critical(f"Unhandled exception in master loop: {e}", exc_info=True)
                 time.sleep(5)
 
+        self.record_server_stop()
         logger.info("Master orchestrator stopped cleanly.")
 
     def replan_daily_routine(self):
