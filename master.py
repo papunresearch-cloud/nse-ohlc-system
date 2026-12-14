@@ -402,6 +402,7 @@ class MasterOrchestrator:
         self.last_command_ts = time.time() * 1000
         self.server_start_epoch = 0.0
         self.server_start_ist = ""
+        self.instance_id = f"{int(time.time())}-{os.getpid()}"
 
         self.post_market_sync_done = False
         self.post_market_screener_done = False
@@ -436,6 +437,7 @@ class MasterOrchestrator:
 
             db.reference("system_status").update({
                 "backend_power": "RUNNING",
+                "active_instance_id": self.instance_id,
                 "last_start_time": self.server_start_ist,
                 "start_epoch": self.server_start_epoch,
                 "last_heartbeat": self.server_start_ist,
@@ -463,13 +465,23 @@ class MasterOrchestrator:
         running_hours = round(max(0.0, (stop_epoch - self.server_start_epoch) / 3600.0), 2) if self.server_start_epoch else 0.0
 
         try:
-            db.reference("system_status").update({
-                "backend_power": "STOPPED",
+            existing = db.reference("system_status").get() or {}
+            active_id = existing.get("active_instance_id") if isinstance(existing, dict) else None
+            is_superseded = bool(active_id and active_id != self.instance_id)
+
+            update_payload = {
                 "last_stop_time": stop_ist_str,
                 "stop_epoch": stop_epoch,
                 "last_running_hours": running_hours
-            })
-            logger.info(f"[LIFECYCLE] Server stop recorded -> {stop_ist_str} (Running: {running_hours:.2f} hrs)")
+            }
+            if not is_superseded:
+                update_payload["backend_power"] = "STOPPED"
+
+            db.reference("system_status").update(update_payload)
+            logger.info(
+                f"[LIFECYCLE] Server stop recorded -> {stop_ist_str} "
+                f"(Running: {running_hours:.2f} hrs, superseded={is_superseded})"
+            )
         except Exception as e:
             logger.error(f"[LIFECYCLE] Failed to record server stop: {e}")
 
