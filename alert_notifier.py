@@ -28,15 +28,19 @@ IST = pytz.timezone(TIMEZONE)
 
 
 def resolve_telegram_recipients(target_chat_ids: list = None) -> set:
-    """Resolves valid numeric Telegram Chat IDs from provided list, Firebase contacts, and config fallback."""
+    """Resolves valid numeric Telegram Chat IDs from provided list and config fallback."""
     recipients = set()
-    for cid in (target_chat_ids or []):
-        clean_cid = str(cid).strip()
-        if clean_cid.isdigit() and len(clean_cid) in [8, 9, 10]:
-            recipients.add(clean_cid)
+    candidates = list(target_chat_ids or [])
+    if TELEGRAM_CHAT_ID:
+        candidates.append(TELEGRAM_CHAT_ID)
 
-    if TELEGRAM_CHAT_ID and str(TELEGRAM_CHAT_ID).strip().isdigit():
-        recipients.add(str(TELEGRAM_CHAT_ID).strip())
+    for cid in candidates:
+        clean_cid = str(cid).strip()
+        if not clean_cid:
+            continue
+        digits_only = clean_cid[1:] if clean_cid.startswith("-") else clean_cid
+        if digits_only.isdigit() and len(digits_only) >= 5:
+            recipients.add(clean_cid)
 
     return recipients
 
@@ -81,17 +85,18 @@ def send_server_lifecycle_alert(
     try:
         alerts_root = db.reference("alerts").get() or {}
         if isinstance(alerts_root, dict):
-            contacts_dict = alerts_root.get("whatsapp", {}) or {}
-            if isinstance(contacts_dict, dict):
-                for item in contacts_dict.values():
-                    if isinstance(item, dict) and item.get("enabled", True):
-                        cid = str(item.get("phone", "")).strip()
-                        if cid:
-                            active_chat_ids.append(cid)
+            contacts_raw = alerts_root.get("whatsapp", {}) or {}
+            items = contacts_raw.values() if isinstance(contacts_raw, dict) else (contacts_raw if isinstance(contacts_raw, list) else [])
+            for item in items:
+                if isinstance(item, dict) and item.get("enabled", True):
+                    cid = str(item.get("phone", "")).strip()
+                    if cid:
+                        active_chat_ids.append(cid)
     except Exception as e:
         logger.warning(f"[SERVER-TELEGRAM] Could not read Firebase alert contacts, using fallback: {e}")
 
     recipients = resolve_telegram_recipients(active_chat_ids)
+    logger.info(f"[SERVER-TELEGRAM] Dispatching {event_type} alert to {len(recipients)} recipient(s)...")
 
     if event_type == "STARTED":
         prev_stop_line = f"• *Last Stop:* `{stopped_at}`\n" if stopped_at else ""
@@ -112,7 +117,7 @@ def send_server_lifecycle_alert(
             f"• *Reason:* `{reason_str}`\n"
         )
 
-    _post_telegram_message(recipients, message, tag="SERVER-TELEGRAM", timeout=5)
+    _post_telegram_message(recipients, message, tag="SERVER-TELEGRAM", timeout=10)
 
 
 def send_telegram_alert(target_chat_ids: list, stock_code: str, alert_type: str, cmp_val: float, boundary_val: float = None):
